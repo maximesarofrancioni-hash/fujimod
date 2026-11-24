@@ -76,3 +76,60 @@ fn invalid_extents_are_refused() {
     value["setup"]["guard"]["output_state"]["address"] = json!(u32::MAX);
     assert!(decode(value).is_err());
 }
+fn xp5_document() -> Value {
+    let mut value = document();
+    value.as_object_mut().unwrap().remove("setup");
+    value["xp5_setup"] = json!({"memory_read_bytes":256,"configuration_bytes":4096,
+        "configuration_pointer":8192,"debug_offset":247,"guard":{"offset":163,"value":1},
+        "system_mode":{"address":8208,"value":7},"callback_slot":8216,
+        "code_checks":[{"name":"reader","address":12288,"size":64,"sha256":"c".repeat(64)}]});
+    value
+}
+#[test]
+fn xp5_setup_is_selected_without_the_exr2_contract() {
+    let definition = decode(xp5_document()).unwrap();
+    let Preparation::Xp5(setup) = definition.preparation().unwrap() else {
+        panic!("XP5 setup expected");
+    };
+    assert_eq!(setup.identity.products, ["BODY"]);
+    assert_eq!((setup.guard.offset, setup.guard.value), (163, 1));
+    assert!(matches!(
+        definition.setup(),
+        Err(WorkflowError::Missing("service setup"))
+    ));
+    assert!(matches!(
+        decode(document()).unwrap().preparation().unwrap(),
+        Preparation::Exr2(_)
+    ));
+}
+#[test]
+fn xp5_setup_refuses_conflicts_and_invalid_facts() {
+    let mut both = xp5_document();
+    both["setup"] = document()["setup"].clone();
+    assert!(matches!(decode(both), Err(WorkflowError::SetupConflict)));
+    for (field, value) in [
+        ("memory_read_bytes", json!(0)),
+        ("memory_read_bytes", json!(257)),
+        ("debug_offset", json!(4096)),
+        ("debug_offset", json!(163)),
+        ("guard", json!({"offset":163,"value":0})),
+        ("configuration_pointer", json!(8196)),
+        ("callback_slot", json!(u32::MAX - 3)),
+        ("system_mode", json!({"address":8210,"value":7})),
+        ("code_checks", json!([])),
+    ] {
+        let mut document = xp5_document();
+        document["xp5_setup"][field] = value;
+        assert!(decode(document).is_err(), "{field} accepted");
+    }
+    let mut persistence = xp5_document();
+    persistence["persistence"] = json!({"callback":{"address":8228,"stock":123},"output_fields":8224,
+        "adapter":{"address":4224,"bytes":[1]},
+        "cache":{"clean":1,"instruction_invalidate":2,"barrier":3,"instruction_barrier":4},
+        "code_checks":[],"storage":{"geometry":{"address":4300,"words":[1]},
+            "banks":[{"address":4400,"size":8}]},"preferences":{"address":4500,"size":4}});
+    assert!(matches!(
+        decode(persistence),
+        Err(WorkflowError::Missing("service setup"))
+    ));
+}

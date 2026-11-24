@@ -9,7 +9,7 @@ use crate::{
     Limits,
     access::{Access, range},
 };
-use fujimod_catalog_workflows::{Guard, ServiceSetup, WorkflowError};
+use fujimod_catalog_workflows::{DeviceIdentity, Guard, ServiceSetup, WorkflowError};
 use fujimod_usb::{
     ff80::{
         Session, SessionState,
@@ -26,6 +26,10 @@ pub enum ServiceModeError {
     Definition(#[from] WorkflowError),
     #[error("connected device {0:?} is not the selected camera")]
     OtherCamera(String),
+    #[error("connected camera reports internal version {0:?}, not the selected firmware")]
+    OtherVersion(String),
+    #[error("the reset guard is {0:#x}; stock service mode has not set it")]
+    GuardNotSet(u8),
     #[error(
         "configuration RAM is {capacity:#x} bytes in {page:#x}-byte pages; the definition differs"
     )]
@@ -53,11 +57,10 @@ pub struct GuardArmed {
 }
 
 /// The connected device names the selected camera.
-pub(crate) async fn check_product(session: &mut Session, camera: &ServiceSetup) -> Result<()> {
+pub(crate) async fn check_product(session: &mut Session, identity: &DeviceIdentity) -> Result<()> {
     let product = session.device_info(InfoSelector::Product).await?.text;
     let normalized = product.to_uppercase().replace('-', "");
-    if camera
-        .identity
+    if identity
         .products
         .iter()
         .any(|name| normalized.contains(&name.to_uppercase().replace('-', "")))
@@ -121,7 +124,7 @@ async fn prepare(
     let guard = camera.guard.clone();
     let debug = camera.debug_offset;
     progress("Checking the camera");
-    check_product(session, camera).await?;
+    check_product(session, &camera.identity).await?;
     let geometry = session
         .configuration_geometry(ConfigurationView::Ram)
         .await?;
@@ -249,6 +252,8 @@ async fn arm(
     }
     Ok(())
 }
+
+pub mod xp5;
 
 #[cfg(test)]
 mod tests;

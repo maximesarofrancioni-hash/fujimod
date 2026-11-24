@@ -27,7 +27,7 @@ fn camera() -> ServiceSetup {
     .unwrap()
     .clone()
 }
-fn byte(offset: u32, value: u8, write: bool) -> Vec<Exchange> {
+pub(super) fn byte(offset: u32, value: u8, write: bool) -> Vec<Exchange> {
     let location = ConfigurationLocation {
         view: ConfigurationView::Ram,
         page: 0,

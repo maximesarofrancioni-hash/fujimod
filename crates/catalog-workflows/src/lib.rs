@@ -20,6 +20,8 @@ pub enum WorkflowError {
     Range,
     #[error("workflow has no located {0} capability")]
     Missing(&'static str),
+    #[error("workflow declares more than one service setup")]
+    SetupConflict,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -136,6 +138,73 @@ pub struct ServiceSetup {
     pub debug_offset: u32,
     pub guard: Guard,
 }
+/// A configuration RAM byte that must already hold `value`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequiredByte {
+    pub offset: u32,
+    pub value: u8,
+}
+/// A 32-bit memory word that must hold `value`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequiredWord {
+    pub address: u32,
+    pub value: u32,
+}
+/// X-Processor 5 service-session facts. Preparation verifies them and arms
+/// nothing: the stock service entry must already have set the reset guard.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Xp5ServiceSetup {
+    #[serde(skip)]
+    pub identity: DeviceIdentity,
+    pub memory_read_bytes: u32,
+    /// Extent of the active configuration RAM the offsets index.
+    pub configuration_bytes: u32,
+    /// Address of the 64-bit pointer to the active configuration RAM.
+    pub configuration_pointer: u32,
+    pub debug_offset: u32,
+    pub guard: RequiredByte,
+    pub system_mode: RequiredWord,
+    /// Address of the 64-bit command callback; stock service mode holds zero.
+    pub callback_slot: u32,
+    pub code_checks: Vec<RegionCheck>,
+}
+impl Xp5ServiceSetup {
+    fn validate(&self) -> Result<(), WorkflowError> {
+        for (address, size) in [
+            (self.configuration_pointer, 8),
+            (self.callback_slot, 8),
+            (self.system_mode.address, 4),
+        ] {
+            Range { address, size }.validate()?;
+            if address % size != 0 {
+                return Err(WorkflowError::Range);
+            }
+        }
+        for check in &self.code_checks {
+            check.range.validate()?;
+        }
+        if self.memory_read_bytes == 0
+            || self.memory_read_bytes > 256
+            || self.debug_offset >= self.configuration_bytes
+            || self.guard.offset >= self.configuration_bytes
+            || self.guard.offset == self.debug_offset
+            || self.guard.value != 1
+            || self.code_checks.is_empty()
+        {
+            return Err(WorkflowError::Range);
+        }
+        Ok(())
+    }
+}
+/// The service setup a firmware's workflow selects.
+#[derive(Clone, Copy, Debug)]
+pub enum Preparation<'a> {
+    Exr2(&'a ServiceSetup),
+    Xp5(&'a Xp5ServiceSetup),
+}
 #[derive(Clone, Debug)]
 pub struct DebugPersistence {
     pub callback: u32,
@@ -211,12 +280,14 @@ pub struct Document {
     firmware_sha256: String,
     identity: DeviceIdentity,
     setup: Option<ServiceSetup>,
+    xp5_setup: Option<Xp5ServiceSetup>,
     persistence: Option<Persistence>,
 }
 #[derive(Clone, Debug)]
 pub struct WorkflowDefinition {
     identity: FirmwareIdentity,
     setup: Option<ServiceSetup>,
+    xp5_setup: Option<Xp5ServiceSetup>,
     persistence: Option<DebugPersistence>,
 }
 impl WorkflowDefinition {
@@ -253,6 +324,13 @@ impl WorkflowDefinition {
         }
         for check in &raw.identity.code_checks {
             check.range.validate()?;
+        }
+        if raw.setup.is_some() && raw.xp5_setup.is_some() {
+            return Err(WorkflowError::SetupConflict);
+        }
+        if let Some(setup) = &mut raw.xp5_setup {
+            setup.validate()?;
+            setup.identity = raw.identity.clone();
         }
         if let Some(setup) = &mut raw.setup {
             setup.identity = raw.identity;
@@ -336,6 +414,7 @@ impl WorkflowDefinition {
         Ok(Self {
             identity,
             setup: raw.setup,
+            xp5_setup: raw.xp5_setup,
             persistence,
         })
     }
@@ -346,6 +425,14 @@ impl WorkflowDefinition {
         self.setup
             .as_ref()
             .ok_or(WorkflowError::Missing("service setup"))
+    }
+    /// The selected service setup, whichever processor family it describes.
+    pub fn preparation(&self) -> Result<Preparation<'_>, WorkflowError> {
+        match (&self.setup, &self.xp5_setup) {
+            (Some(setup), None) => Ok(Preparation::Exr2(setup)),
+            (None, Some(setup)) => Ok(Preparation::Xp5(setup)),
+            _ => Err(WorkflowError::Missing("service setup")),
+        }
     }
     pub fn persistence(&self) -> Result<&DebugPersistence, WorkflowError> {
         self.persistence

@@ -1,7 +1,9 @@
 //! Firmware-selected camera workflows share the session's ordinary lease.
 use crate::{error::property, session::Operation, session::Session, *};
 use fujimod_catalog_firmware_identity::FirmwareIdentity;
-use fujimod_catalog_workflows::{DebugPersistence, ServiceSetup, WorkflowDefinition};
+use fujimod_catalog_workflows::{
+    DebugPersistence, Preparation, ServiceSetup, WorkflowDefinition, Xp5ServiceSetup,
+};
 use fujimod_workflows::{Limits, bulk, debug_mode, service_mode};
 
 pub(crate) enum Action {
@@ -10,8 +12,14 @@ pub(crate) enum Action {
     Enter,
     Leave,
 }
+/// The selected setup. Only service preparation accepts XP5; arming the guard
+/// and debug persistence are EXR II workflows.
+enum Setup {
+    Exr2(ServiceSetup),
+    Xp5(Xp5ServiceSetup),
+}
 pub(crate) struct Workflow {
-    camera: ServiceSetup,
+    setup: Setup,
     persistence: Option<DebugPersistence>,
     limits: Limits,
     action: Action,
@@ -42,14 +50,22 @@ impl Session {
             FirmwareIdentity::new(firmware_id, firmware_sha256).map_err(workflow_error)?;
         let definition =
             WorkflowDefinition::from_json(workflow_facts, &identity).map_err(workflow_error)?;
-        let camera = definition.setup().map_err(workflow_error)?.clone();
+        let setup = match action {
+            Action::PrepareServiceSession => {
+                match definition.preparation().map_err(workflow_error)? {
+                    Preparation::Exr2(setup) => Setup::Exr2(setup.clone()),
+                    Preparation::Xp5(setup) => Setup::Xp5(setup.clone()),
+                }
+            }
+            _ => Setup::Exr2(definition.setup().map_err(workflow_error)?.clone()),
+        };
         let persistence = if matches!(action, Action::Enter | Action::Leave) {
             Some(definition.persistence().map_err(workflow_error)?.clone())
         } else {
             None
         };
         self.call(Operation::Workflow(Workflow {
-            camera,
+            setup,
             persistence,
             limits: Limits {
                 memory: self.limits.memory,
@@ -115,25 +131,30 @@ impl Workflow {
         let result = js_sys::Object::new();
         match self.action {
             Action::ArmResetGuard | Action::PrepareServiceSession => {
-                let armed = match self.action {
-                    Action::PrepareServiceSession => {
+                let armed = match (&self.action, &self.setup) {
+                    (Action::PrepareServiceSession, Setup::Exr2(camera)) => {
                         service_mode::prepare_service_session(
                             session,
-                            &self.camera,
+                            camera,
                             self.limits,
                             &mut progress,
                         )
                         .await
                     }
-                    _ => {
-                        service_mode::arm_reset_guard(
+                    (Action::PrepareServiceSession, Setup::Xp5(setup)) => {
+                        service_mode::xp5::prepare_service_session(
                             session,
-                            &self.camera,
+                            setup,
                             self.limits,
                             &mut progress,
                         )
                         .await
                     }
+                    (_, Setup::Exr2(camera)) => {
+                        service_mode::arm_reset_guard(session, camera, self.limits, &mut progress)
+                            .await
+                    }
+                    (_, Setup::Xp5(_)) => unreachable!("only service preparation selects XP5"),
                 }
                 .map_err(|source| match source {
                     service_mode::ServiceModeError::Usb(source) => error(source),
@@ -145,11 +166,14 @@ impl Workflow {
                 property(&result, "debugFlagBefore", armed.debug_flag_before);
             }
             Action::Enter | Action::Leave => {
+                let Setup::Exr2(camera) = &self.setup else {
+                    unreachable!("debug persistence selects the EXR II setup")
+                };
                 let outcome = match self.action {
                     Action::Enter => {
                         debug_mode::enter(
                             session,
-                            &self.camera,
+                            camera,
                             self.persistence.as_ref().expect("qualified persistence"),
                             self.limits,
                             &mut progress,
@@ -159,7 +183,7 @@ impl Workflow {
                     Action::Leave => {
                         debug_mode::leave(
                             session,
-                            &self.camera,
+                            camera,
                             self.persistence.as_ref().expect("qualified persistence"),
                             self.limits,
                             &mut progress,
