@@ -90,7 +90,10 @@ impl Device {
     }
 }
 fn matches_filter(d: &Device, filter: DeviceFilter) -> bool {
-    d.vendor_id() == 0x04cb && (filter == DeviceFilter::Fujifilm || d.product_id() == 0xff80)
+    matches_ids(d.vendor_id(), d.product_id(), filter)
+}
+fn matches_ids(vendor: u16, product: u16, filter: DeviceFilter) -> bool {
+    vendor == 0x04cb && (filter == DeviceFilter::Fujifilm || product == 0xff80)
 }
 pub async fn discover(filter: DeviceFilter) -> Result<Vec<Device>> {
     #[cfg(not(target_arch = "wasm32"))]
@@ -175,7 +178,12 @@ pub async fn interfaces(info: &Device) -> Result<Vec<InterfaceSelection>> {
             })
             .collect());
     };
-    let device = info.open().await?;
+    Ok(bulk_interfaces(&info.open().await?))
+}
+
+/// Every configuration/interface/alternate setting with one bulk IN and one
+/// bulk OUT endpoint.
+fn bulk_interfaces(device: &nusb::Device) -> Vec<InterfaceSelection> {
     let mut selections = Vec::new();
     for config in device.configurations() {
         for interface in config.interface_alt_settings() {
@@ -193,7 +201,7 @@ pub async fn interfaces(info: &Device) -> Result<Vec<InterfaceSelection>> {
             }
         }
     }
-    Ok(selections)
+    selections
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -339,7 +347,39 @@ impl Connection {
                 uncertain: false,
             });
         };
-        let device = info.open().await?;
+        Self::open_device(info.open().await?, selection, options).await
+    }
+
+    /// Opens a device the platform already opened for this process, such as
+    /// the usbdevfs file descriptor Android grants an app for one USB device.
+    /// The device must be a Fujifilm camera matching `filter` and offer exactly
+    /// one bulk interface. No ff80 commands are sent here.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub async fn open_fd(
+        fd: std::os::fd::OwnedFd,
+        filter: DeviceFilter,
+        options: TransferOptions,
+    ) -> Result<Self> {
+        if options.timeout.is_zero() {
+            return Err(Error::InvalidTimeout);
+        }
+        check_limit(8, options.max_reply_bytes.get())?;
+        let device = nusb::Device::from_fd(fd).await?;
+        let descriptor = device.device_descriptor();
+        if !matches_ids(descriptor.vendor_id(), descriptor.product_id(), filter) {
+            return Err(Error::InvalidInterface);
+        }
+        let [selection] = bulk_interfaces(&device)[..] else {
+            return Err(Error::InvalidInterface);
+        };
+        Self::open_device(device, selection, options).await
+    }
+
+    async fn open_device(
+        device: nusb::Device,
+        selection: InterfaceSelection,
+        options: TransferOptions,
+    ) -> Result<Self> {
         let descriptor = device
             .configurations()
             .find(|c| c.configuration_value() == selection.configuration)
@@ -825,6 +865,28 @@ mod tests {
             std::future::pending::<()>(),
         ));
         assert!(matches!(result, Err(Error::Timeout(TransferStage::BulkIn))));
+    }
+    #[test]
+    fn device_filter_admits_only_fujifilm_and_the_diagnostic_product() {
+        assert!(matches_ids(0x04cb, 0xff80, DeviceFilter::Diagnostic));
+        assert!(!matches_ids(0x04cb, 0x0313, DeviceFilter::Diagnostic));
+        assert!(matches_ids(0x04cb, 0x0313, DeviceFilter::Fujifilm));
+        assert!(!matches_ids(0x18d1, 0xff80, DeviceFilter::Fujifilm));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_descriptor_that_is_not_a_usb_device_is_refused() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let options = TransferOptions {
+            timeout: Duration::from_secs(1),
+            max_reply_bytes: NonZeroU32::new(8).unwrap(),
+        };
+        let result = futures_lite::future::block_on(Connection::open_fd(
+            file.into(),
+            DeviceFilter::Diagnostic,
+            options,
+        ));
+        assert!(result.is_err());
     }
 }
 

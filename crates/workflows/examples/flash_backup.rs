@@ -4,11 +4,18 @@
 //! first 16 spare bytes of the pages a JSON `{reader, offsets}` request names.
 //! --pages reads the main bytes of the pages a JSON `{offsets}` request names,
 //! one stock call per page, into pages.bin. Live device selection uses
-//! FUJIMOD_USB_DEVICE (bus-port hex) or FUJIMOD_USB_PROXY_URL.
+//! FUJIMOD_USB_DEVICE (bus-port hex) or FUJIMOD_USB_PROXY_URL, or on Linux and
+//! Android FUJIMOD_USB_FD: a usbdevfs file descriptor the platform already
+//! opened, as Termux's `termux-usb -r -e` passes one (backup and --identify only).
+//! flash_backup --identify opens the selected camera, reads its product and
+//! internal version, and closes the session; it sends no write.
 use fujimod_catalog::ReferenceCatalog;
 use fujimod_usb::{
     connection::{self, Connection, DeviceFilter, TransferOptions},
-    ff80::{SessionState, commands::memory::DebugMemoryLimits},
+    ff80::{
+        SessionState,
+        commands::{info::InfoSelector, memory::DebugMemoryLimits},
+    },
     trace::{Action, Trace},
 };
 use fujimod_workflows::{Limits, flash};
@@ -132,8 +139,133 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     futures_lite::future::block_on(run())
 }
 
+/// The camera a run uses: a usbdevfs file descriptor the platform granted, or
+/// the one diagnostic camera discovery selects.
+enum Camera {
+    Fd(i32),
+    Device(Box<connection::Device>, connection::InterfaceSelection),
+}
+
+async fn select_camera() -> Result<Camera, Box<dyn std::error::Error>> {
+    if let Ok(value) = std::env::var("FUJIMOD_USB_FD") {
+        if std::env::var("FUJIMOD_USB_DEVICE").is_ok()
+            || std::env::var("FUJIMOD_USB_PROXY_URL").is_ok()
+        {
+            return Err(
+                "FUJIMOD_USB_FD excludes FUJIMOD_USB_DEVICE and FUJIMOD_USB_PROXY_URL".into(),
+            );
+        }
+        let fd: i32 = value
+            .parse()
+            .map_err(|_| "FUJIMOD_USB_FD must be a file descriptor number")?;
+        if fd < 3 {
+            return Err("FUJIMOD_USB_FD must not name a standard stream".into());
+        }
+        return Ok(Camera::Fd(fd));
+    }
+    let device_key = std::env::var("FUJIMOD_USB_DEVICE").ok();
+    if device_key.is_none() && std::env::var("FUJIMOD_USB_PROXY_URL").is_err() {
+        return Err("Select FUJIMOD_USB_DEVICE, FUJIMOD_USB_PROXY_URL or FUJIMOD_USB_FD".into());
+    }
+    let mut devices: Vec<_> = connection::discover(DeviceFilter::Diagnostic)
+        .await?
+        .into_iter()
+        .filter(|d| {
+            device_key.as_ref().is_none_or(|key| {
+                let ports = d
+                    .port_chain()
+                    .iter()
+                    .map(|p| format!("{p:02x}"))
+                    .collect::<String>();
+                *key == format!("{}-{ports}", d.bus_id())
+            })
+        })
+        .collect();
+    if devices.len() != 1 {
+        return Err("Expected exactly one selected diagnostic camera".into());
+    }
+    let interfaces = connection::interfaces(&devices[0]).await?;
+    if interfaces.len() != 1 {
+        return Err("Expected one diagnostic interface".into());
+    }
+    Ok(Camera::Device(Box::new(devices.remove(0)), interfaces[0]))
+}
+
+impl Camera {
+    async fn open(
+        self,
+        options: TransferOptions,
+    ) -> Result<Connection, Box<dyn std::error::Error>> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Camera::Fd(fd) => {
+                use std::os::fd::{FromRawFd, OwnedFd};
+                // SAFETY: the platform passed this descriptor to this process for
+                // the camera; nothing else in the process uses or closes it.
+                let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                Ok(Connection::open_fd(fd, DeviceFilter::Diagnostic, options).await?)
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            Camera::Fd(_) => Err("FUJIMOD_USB_FD is supported on Linux and Android only".into()),
+            Camera::Device(device, interface) => {
+                Ok(Connection::open(&device, interface, options).await?)
+            }
+        }
+    }
+    fn discovered(
+        self,
+    ) -> Result<(connection::Device, connection::InterfaceSelection), Box<dyn std::error::Error>>
+    {
+        match self {
+            Camera::Device(device, interface) => Ok((*device, interface)),
+            Camera::Fd(_) => {
+                Err("--spare and --pages need a discovered camera, not FUJIMOD_USB_FD".into())
+            }
+        }
+    }
+}
+
+/// Open the selected camera, read its product and internal version, and close.
+async fn identify() -> Result<(), Box<dyn std::error::Error>> {
+    let connection = select_camera()
+        .await?
+        .open(TransferOptions {
+            timeout: Duration::from_secs(10),
+            max_reply_bytes: NonZeroU32::new(8 * 1024 * 1024).unwrap(),
+        })
+        .await?;
+    connection.set_tool("Identify".into());
+    let mut session = connection.begin_session(None).await?;
+    let product = session.device_info(InfoSelector::Product).await;
+    let version = match &product {
+        Ok(_) => Some(session.device_info(InfoSelector::InternalVersion).await),
+        Err(_) => None,
+    };
+    let closed = if session.state() == SessionState::Ready {
+        session.close().await.map(|_| ()).map_err(|e| e.to_string())
+    } else {
+        Err("Session completion unknown; close withheld".into())
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "product": product.as_ref().ok().map(|info| info.text.clone()),
+            "internal_version": version.as_ref().and_then(|v| v.as_ref().ok()).map(|info| info.text.clone()),
+            "session_closed": closed.is_ok(),
+            "session_close_error": closed.as_ref().err(),
+        })
+    );
+    product?;
+    version.transpose()?;
+    closed?;
+    Ok(())
+}
+
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args == ["--identify"] {
+        return identify().await;
+    }
     let mut spare = None;
     let mut pages = None;
     let diagnostic = match args.get(3).map(String::as_str) {
@@ -187,56 +319,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() == 2 {
         return Ok(());
     }
-    let device_key = std::env::var("FUJIMOD_USB_DEVICE").ok();
-    if device_key.is_none() && std::env::var("FUJIMOD_USB_PROXY_URL").is_err() {
-        return Err("Select FUJIMOD_USB_DEVICE or FUJIMOD_USB_PROXY_URL".into());
-    }
-    let devices: Vec<_> = connection::discover(DeviceFilter::Diagnostic)
-        .await?
-        .into_iter()
-        .filter(|d| {
-            device_key.as_ref().is_none_or(|key| {
-                let ports = d
-                    .port_chain()
-                    .iter()
-                    .map(|p| format!("{p:02x}"))
-                    .collect::<String>();
-                *key == format!("{}-{ports}", d.bus_id())
-            })
-        })
-        .collect();
-    if devices.len() != 1 {
-        return Err("Expected exactly one selected diagnostic camera".into());
-    }
-    let interfaces = connection::interfaces(&devices[0]).await?;
-    if interfaces.len() != 1 {
-        return Err("Expected one diagnostic interface".into());
+    let camera = select_camera().await?;
+    if matches!(camera, Camera::Fd(_)) && (spare.is_some() || pages.is_some()) {
+        return Err("--spare and --pages need a discovered camera, not FUJIMOD_USB_FD".into());
     }
     let output = PathBuf::from(&args[1]);
     fs::create_dir(&output)?;
     if let Some(request) = spare {
+        let (device, interface) = camera.discovered()?;
         return read_spare(
-            &devices[0],
-            interfaces[0],
-            &bulk,
-            &flash,
-            &artifact,
-            &image,
-            &request,
-            &output,
+            &device, interface, &bulk, &flash, &artifact, &image, &request, &output,
         )
         .await;
     }
     if let Some(request) = pages {
+        let (device, interface) = camera.discovered()?;
         return read_pages(
-            &devices[0],
-            interfaces[0],
-            &bulk,
-            &flash,
-            &artifact,
-            &image,
-            &request,
-            &output,
+            &device, interface, &bulk, &flash, &artifact, &image, &request, &output,
         )
         .await;
     }
@@ -256,15 +355,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         spans: BTreeMap::new(),
         delivered: 0,
     };
-    let connection = Connection::open(
-        &devices[0],
-        interfaces[0],
-        TransferOptions {
+    let connection = camera
+        .open(TransferOptions {
             timeout: Duration::from_secs(10),
             max_reply_bytes: NonZeroU32::new(8 * 1024 * 1024).unwrap(),
-        },
-    )
-    .await?;
+        })
+        .await?;
     connection.set_tool("Whole-flash backup".into());
     let trace = Trace::new(
         NonZeroU32::new(32768).unwrap(),
