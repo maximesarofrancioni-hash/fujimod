@@ -147,7 +147,7 @@ fn refusals_after_borrowing_restore_the_gate() {
             Err(ServiceModeError::Unexpected { name, value }) => {
                 assert_eq!((name.as_str(), value), ("system mode", 6))
             }
-            Err(ServiceModeError::Callbacks) => {}
+            Err(ServiceModeError::CallbackSlotInUse(slot)) => assert_eq!(slot, 1),
             other => panic!("unexpected outcome {other:?}"),
         }
         assert_eq!(remaining, 0);

@@ -40,6 +40,8 @@ pub enum ServiceModeError {
     CodeDiffers(String),
     #[error("service callbacks are not stock")]
     Callbacks,
+    #[error("the command callback slot is in use ({0:#x}); stock service mode leaves it empty")]
+    CallbackSlotInUse(u64),
     #[error("the reset guard did not verify")]
     GuardUnverified,
     #[error("user settings changed while arming the guard")]

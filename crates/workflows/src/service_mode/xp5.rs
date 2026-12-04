@@ -124,8 +124,14 @@ async fn confirm(
             value: mode,
         });
     }
-    if read(session, setup.callback_slot, 8, limits).await? != [0; 8] {
-        return Err(ServiceModeError::Callbacks);
+    let callback = u64::from_le_bytes(
+        read(session, setup.callback_slot, 8, limits)
+            .await?
+            .try_into()
+            .expect("eight bytes"),
+    );
+    if callback != 0 {
+        return Err(ServiceModeError::CallbackSlotInUse(callback));
     }
     if read(session, setup.configuration_pointer, 8, limits).await? == [0; 8] {
         return Err(ServiceModeError::Unexpected {
